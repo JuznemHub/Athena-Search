@@ -28,6 +28,6 @@
   },
   "version": "1.0.71",
   "overrides": {
-    "minimatch": "^11.0.5"
+    "minimatch": "^11.0.10"
   }
 }
