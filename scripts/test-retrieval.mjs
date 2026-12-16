@@ -1112,6 +1112,12 @@ console.log('section layout tests passed');
   assert.ok(shared.includes('Our latest camera guide.'), 'a different post is still printed');
   for (const message of ['1', '2', '3', '4']) assert.ok(shared.includes(`Message ${message}</a>`), `share ${message} keeps its origin link`);
   assert.ok(shared.indexOf('Message 4</a>') < shared.indexOf('Use an api key'), 'repeat shares are listed with the text they share');
+  const linked = (message, url) => ({ ...post('1004', message, 'Project home and Download'), message: { entities: [{ type: 'text_link', offset: 17, length: 8, url }] } });
+  const builds = telegramSearchRowHtml({
+    title: 'App', url: 'https://example.com/app', notes: 'An app.', tags: '[]',
+    source_posts: [linked('5', 'https://example.com/linux'), linked('6', 'https://example.com/windows')],
+  }, '');
+  for (const target of ['linux', 'windows']) assert.ok(builds.includes(`<a href="https://example.com/${target}">Download</a>`), `same text with its own ${target} link keeps that link`);
 }
 
 console.log('search card readability tests passed');

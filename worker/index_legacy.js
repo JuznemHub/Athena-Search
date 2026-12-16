@@ -9763,7 +9763,8 @@ function plainTextExcerpt(value, maxChars) {
 
 /** Source posts grouped by text, in their original order, so a post re-shared
  *  in several chats or topics prints once. Whitespace is ignored, and a short
- *  counter or credit line added on a re-share ("1/4") is still the same post. */
+ *  counter or credit line added on a re-share ("1/4") is still the same post.
+ *  Posts that read the same but link elsewhere (hidden links) stay separate. */
 function groupSharedPosts(posts) {
   const groups = [];
   const sameText = (a, b) => {
@@ -9773,9 +9774,12 @@ function groupSharedPosts(posts) {
   };
   for (const post of posts || []) {
     const key = String(post?.message_text ?? '').replace(/\s+/g, ' ').trim();
-    const group = key && groups.find((g) => g.key && sameText(g.key, key));
+    const message = post?.message || {};
+    const links = [...new Set((message.entities || message.caption_entities || [])
+      .map((entity) => entity?.url).filter((url) => /^https?:\/\//i.test(url || '')))].sort().join(' ');
+    const group = key && groups.find((g) => g.key && g.links === links && sameText(g.key, key));
     if (group) group.posts.push(post);
-    else groups.push({ key, posts: [post] });
+    else groups.push({ key, links, posts: [post] });
   }
   return groups.map((g) => g.posts);
 }
