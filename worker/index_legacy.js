@@ -9407,44 +9407,59 @@ async function deleteSearchHitRow(env, session, hit, actorUser, tgFrom) {
   });
 }
 
-async function fetchSearchSessionWidgetPage(env, session, tgUserId, athenaUser, { pageSize = TG_WIDGET_PAGE_SIZE } = {}) {
-  let docIds = null;
-  if (session.doc_ids) {
-    try { docIds = JSON.parse(session.doc_ids); } catch (_) { docIds = null; }
+/** doc_ids of an /ai session (the rows its answer was built from), or null
+ *  for a keyword search session. */
+function sessionDocIds(session) {
+  if (!session?.doc_ids) return null;
+  try {
+    const ids = JSON.parse(session.doc_ids);
+    return Array.isArray(ids) && ids.length ? ids : null;
+  } catch (_) {
+    return null;
   }
+}
+
+/** Rows an /ai answer was built from, in retrieval order. Uploaded documents
+ *  are not in the links table, so ids missing there are looked up as files. */
+async function loadAiSourceRows(env, session, docIds) {
+  const tbl = session.scope === 'personal' ? 'personal_links' : 'links';
+  const col = session.scope === 'personal' ? 'user_id' : 'community_id';
+  const placeholders = docIds.map(() => '?').join(',');
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM ${tbl} WHERE ${col} = ? AND id IN (${placeholders})`
+  ).bind(session.scope_key, ...docIds).all().catch(() => ({ results: [] }));
+  const byId = new Map((results || []).map((r) => [String(r.id), r]));
+  const missingIds = docIds.map((x) => String(x)).filter((id) => !byId.has(id));
+  if (missingIds.length) {
+    const docPlaceholders = missingIds.map(() => '?').join(',');
+    const docScope = session.scope === 'personal' ? 'personal' : 'community';
+    const { results: docRows } = await env.DB.prepare(
+      `SELECT id, filename, content, uploaded_by, created_at FROM uploaded_documents WHERE scope = ? AND ${col} = ? AND id IN (${docPlaceholders})`
+    ).bind(docScope, session.scope_key, ...missingIds).all().catch(() => ({ results: [] }));
+    for (const dr of (docRows || [])) {
+      byId.set(String(dr.id), {
+        id: dr.id,
+        title: dr.filename || 'Document',
+        filename: dr.filename || 'Document',
+        url: '',
+        notes: String(dr.content || '').replace(/\s+/g, ' ').trim().slice(0, 220),
+        tags: ['document'],
+        created_at: dr.created_at,
+        isDocument: true
+      });
+    }
+  }
+  return docIds.map((id) => byId.get(String(id))).filter(Boolean);
+}
+
+async function fetchSearchSessionWidgetPage(env, session, tgUserId, athenaUser, { pageSize = TG_WIDGET_PAGE_SIZE } = {}) {
+  const docIds = sessionDocIds(session);
   let rankedHits;
   let total;
   const pageReq = Math.max(0, Number(session.page || 0));
 
-  if (Array.isArray(docIds) && docIds.length) {
-    const tbl = session.scope === 'personal' ? 'personal_links' : 'links';
-    const col = session.scope === 'personal' ? 'user_id' : 'community_id';
-    const placeholders = docIds.map(() => '?').join(',');
-    const { results } = await env.DB.prepare(
-      `SELECT * FROM ${tbl} WHERE ${col} = ? AND id IN (${placeholders})`
-    ).bind(session.scope_key, ...docIds).all().catch(() => ({ results: [] }));
-    const byId = new Map((results || []).map((r) => [String(r.id), r]));
-    const missingIds = docIds.map((x) => String(x)).filter((id) => !byId.has(id));
-    if (missingIds.length) {
-      const docPlaceholders = missingIds.map(() => '?').join(',');
-      const docScope = session.scope === 'personal' ? 'personal' : 'community';
-      const { results: docRows } = await env.DB.prepare(
-        `SELECT id, filename, content, uploaded_by, created_at FROM uploaded_documents WHERE scope = ? AND ${col} = ? AND id IN (${docPlaceholders})`
-      ).bind(docScope, session.scope_key, ...missingIds).all().catch(() => ({ results: [] }));
-      for (const dr of (docRows || [])) {
-        byId.set(String(dr.id), {
-          id: dr.id,
-          title: dr.filename || 'Document',
-          filename: dr.filename || 'Document',
-          url: '',
-          notes: String(dr.content || '').replace(/\s+/g, ' ').trim().slice(0, 220),
-          tags: ['document'],
-          created_at: dr.created_at,
-          isDocument: true
-        });
-      }
-    }
-    const ordered = docIds.map((id) => byId.get(String(id))).filter(Boolean);
+  if (docIds) {
+    const ordered = await loadAiSourceRows(env, session, docIds);
     total = ordered.length;
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
     const page = Math.min(pageReq, totalPages - 1);
@@ -9634,6 +9649,12 @@ function searchRichButtonRow(sessionId, page, total) {
   if (page < pages - 1) nav.push({ label: 'Next page ▶', data: `search:next:${sessionId}` });
   nav.push({ label: '✖ Close', data: `search:close:${sessionId}` });
   return richButtonRow(nav);
+}
+
+/** The /ai answer's only button. Its sources open as a separate, pageable
+ *  message, so paging or closing them never replaces the answer. */
+function aiSourcesButtonRow(sessionId, count) {
+  return richButtonRow([{ label: `📚 Sources (${count})`, data: `search:src:${sessionId}` }]);
 }
 
 function richSearchRowHtml(row, botUsername = '', buttonsHtml = '', limits = {}) {
@@ -9867,29 +9888,40 @@ function linkifyHashtagsHtml(escapedText, botUsername = '') {
 const TG_SEARCH_PAGE_FIT_STEPS = [{}, { sourceBodyMax: 1500 }, { sourceBodyMax: 500 }, { sourceBodyMax: 200, sourcePostsMax: 3 }];
 
 async function getTelegramSearchPage(env, session) {
-  const accelerated = await meiliSearchScope(env, session.scope, session.scope_key, session.query, {
-    limit: TG_SEARCH_PAGE_SIZE,
-    offset: Math.max(0, Number(session.page || 0)) * TG_SEARCH_PAGE_SIZE
-  });
+  // An /ai session pages the rows its answer was built from, never a fresh
+  // keyword search of the whole question.
+  const docIds = sessionDocIds(session);
   let hits;
   let total;
-  if (accelerated) {
-    hits = accelerated.rows;
-    total = accelerated.total;
+  if (docIds) {
+    const sources = await loadAiSourceRows(env, session, docIds);
+    total = sources.length;
+    const lastPage = Math.max(0, Math.ceil(total / TG_SEARCH_PAGE_SIZE) - 1);
+    const offset = Math.min(Math.max(0, Number(session.page || 0)), lastPage) * TG_SEARCH_PAGE_SIZE;
+    hits = await hydrateSourcePosts(env, session.scope, session.scope_key, sources.slice(offset, offset + TG_SEARCH_PAGE_SIZE));
   } else {
-    const rows = await searchAllLinks(env, session.scope, session.scope_key, session.query, null);
-    const ranked = rankLinks(dedupeLinkRows(rows), session.query, null);
-    total = ranked.length;
-    const start = Math.max(0, Number(session.page || 0)) * TG_SEARCH_PAGE_SIZE;
-    hits = ranked.slice(start, start + TG_SEARCH_PAGE_SIZE);
-  }
-  // Exact-URL safety net: a bare domain or full URL that LIKE/rank missed
-  // (trailing slash, www, scheme) still resolves to the one saved record.
-  if (!hits.length && !total) {
-    try {
-      const one = await resolveSavedLink(env, session.scope, session.scope_key, session.query);
-      if (one) { hits = [one]; total = 1; }
-    } catch (_) {}
+    const accelerated = await meiliSearchScope(env, session.scope, session.scope_key, session.query, {
+      limit: TG_SEARCH_PAGE_SIZE,
+      offset: Math.max(0, Number(session.page || 0)) * TG_SEARCH_PAGE_SIZE
+    });
+    if (accelerated) {
+      hits = accelerated.rows;
+      total = accelerated.total;
+    } else {
+      const rows = await searchAllLinks(env, session.scope, session.scope_key, session.query, null);
+      const ranked = rankLinks(dedupeLinkRows(rows), session.query, null);
+      total = ranked.length;
+      const start = Math.max(0, Number(session.page || 0)) * TG_SEARCH_PAGE_SIZE;
+      hits = ranked.slice(start, start + TG_SEARCH_PAGE_SIZE);
+    }
+    // Exact-URL safety net: a bare domain or full URL that LIKE/rank missed
+    // (trailing slash, www, scheme) still resolves to the one saved record.
+    if (!hits.length && !total) {
+      try {
+        const one = await resolveSavedLink(env, session.scope, session.scope_key, session.query);
+        if (one) { hits = [one]; total = 1; }
+      } catch (_) {}
+    }
   }
   const pages = Math.max(1, Math.ceil(total / TG_SEARCH_PAGE_SIZE));
   const page = Math.min(Math.max(0, Number(session.page || 0)), pages - 1);
@@ -9899,8 +9931,8 @@ async function getTelegramSearchPage(env, session) {
   }
   const start = total ? page * TG_SEARCH_PAGE_SIZE + 1 : 0;
   const end = Math.min(total, page * TG_SEARCH_PAGE_SIZE + hits.length);
-  const label = session.scope === 'personal' ? 'Personal' : 'Community';
-  const header = richHeading(3, `🔍 ${label} Search · ${start}–${end} of ${total}`);
+  const label = docIds ? '📚 Sources' : `🔍 ${session.scope === 'personal' ? 'Personal' : 'Community'} Search`;
+  const header = richHeading(3, `${label} · ${start}–${end} of ${total}`);
   const botUsername = await tagDeeplinkBotUsername(env);
   // Remember this page's hit ids so Edit/Delete callbacks resolve the exact
   // row even if the ranking shifts between taps.
@@ -12589,9 +12621,13 @@ async function handleTelegramCallbackQuery(cq, env, corsHeaders) {
       return new Response('OK', { status: 200, headers: corsHeaders });
     }
     if (action === 'close') {
-      await env.DB.prepare('DELETE FROM telegram_search_sessions WHERE id = ?').bind(session.id).run().catch(() => {});
+      // An /ai session also backs the answer's Sources button; keep it so the
+      // sources can be reopened until the session expires.
+      const aiSources = !!sessionDocIds(session);
+      if (!aiSources) await env.DB.prepare('DELETE FROM telegram_search_sessions WHERE id = ?').bind(session.id).run().catch(() => {});
       await telegramApi(token, 'answerCallbackQuery', { callback_query_id: cq.id });
-      await editTelegramMessage(token, chatId, msgId, `${boldHtml('🔍 Search closed.')}`, null, threadId);
+      // Result pages are rich messages; the rich edit falls back to classic.
+      await editTelegramRichMessage(token, chatId, msgId, richParagraph(boldHtml(aiSources ? '📚 Sources closed.' : '🔍 Search closed.')), threadId);
       return new Response('OK', { status: 200, headers: corsHeaders });
     }
     const callbackUser = await resolveAthenaUserFromTg(env, tgUserId);
@@ -12610,6 +12646,15 @@ async function handleTelegramCallbackQuery(cq, env, corsHeaders) {
         await telegramApi(token, 'answerCallbackQuery', { callback_query_id: cq.id, text: 'Join the community to continue searching', show_alert: true }).catch(() => {});
         return new Response('OK', { status: 200, headers: corsHeaders });
       }
+    }
+    // ---- /ai answer → its sources, as a new message; the answer stays as it is.
+    if (action === 'src') {
+      session.page = 0;
+      await telegramApi(token, 'answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
+      const view = await getTelegramSearchPage(env, session);
+      await env.DB.prepare('UPDATE telegram_search_sessions SET page = ? WHERE id = ?').bind(view.page, session.id).run().catch(() => {});
+      await sendTelegramRichMessage(token, chatId, view.html, threadId, searchRichButtonRow(session.id, view.page, view.total));
+      return new Response('OK', { status: 200, headers: corsHeaders });
     }
     // ---- Per-result Bookmark / AI Enrich / Edit / Delete (same DB rows the website uses).
     if (action === 'bm') {
@@ -19617,6 +19662,7 @@ Rules:
        // at most the top 2 contextual matches inline cleanly (not a bare wall of URLs).
        const hasInlineHref = /<a\s+href=/i.test(aiHtml);
        let aiSessionId = null;
+       let aiSourceCount = 0;
        if (!hasInlineHref && docs.length) {
          const topInline = docs.slice(0, 2).map((d) => {
            const t = escHtml(d.title || titleFromUrl(d.url || ''));
@@ -19628,7 +19674,7 @@ Rules:
            msg += `\n\n${topInline.join('\n')}`;
          }
        }
-       // Paginate the full candidate list behind the button.
+       // The rows this answer was built from, kept for its Sources button.
        try {
          if (docs.length) {
            await ensureTelegramSearchTable(env);
@@ -19642,6 +19688,7 @@ Rules:
            ).bind(sid, String(tgUserId || ''), String(chatId), scope, String(scopeKey),
              String(q || '').trim().slice(0, 240), now, now + TG_SEARCH_SESSION_TTL_MS, JSON.stringify(docIdList)).run();
            aiSessionId = sid;
+           aiSourceCount = docIdList.length;
          }
        } catch (_) {}
 
@@ -19683,7 +19730,7 @@ Rules:
          }
        }
 
-       const aiButtonsHtml = (!widgetSent && aiSessionId) ? searchRichButtonRow(aiSessionId, 0, Number(retrieval.total ?? docs.length)) : null;
+       const aiButtonsHtml = (!widgetSent && aiSessionId && aiSourceCount) ? aiSourcesButtonRow(aiSessionId, aiSourceCount) : null;
 
         // Keep full AI prose in thinkMsgId when longer than the compact widget summary,
         // or replace thinkMsgId cleanly with the widget alone when concise.
