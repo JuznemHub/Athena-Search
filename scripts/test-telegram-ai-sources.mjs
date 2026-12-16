@@ -85,18 +85,18 @@ try {
 
   // More matches than the AI may read, plus unrelated rows that only grow the brain.
   // manual_edited_at keeps background enrichment from rewriting the fixtures.
-  const insertLink = sql.prepare(`INSERT INTO links (id, community_id, url, url_hash, title, notes, tags, added_by, created_at, metadata_version, manual_edited_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+  const insertLink = sql.prepare(`INSERT INTO links (id, community_id, url, url_hash, title, notes, tags, added_by, added_by_user_id, created_at, metadata_version, manual_edited_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
   const matching = [];
   for (let i = 1; i <= MATCHING; i++) {
     const url = `https://tools.fixture-site.dev/monitor-${i}`;
     matching.push({ id: `l_mon_${i}`, url });
     insertLink.run(`l_mon_${i}`, COMMUNITY, url, generateUrlHash(url), `Process monitor ${String(i).padStart(2, '0')}`,
-      'Shows cpu and ram usage of running processes.', '["monitoring"]', 'u_asker', i, 3, 1);
+      'Shows cpu and ram usage of running processes.', '["monitoring"]', 'u_asker', 'u_asker', i, 3, 1);
   }
   for (let i = 1; i <= 10; i++) {
     const url = `https://kitchen.fixture-site.dev/${i}`;
-    insertLink.run(`l_food_${i}`, COMMUNITY, url, generateUrlHash(url), `Cooking notes ${i}`, 'Bread, soup.', '[]', 'u_asker', 100 + i, 3, 1);
+    insertLink.run(`l_food_${i}`, COMMUNITY, url, generateUrlHash(url), `Cooking notes ${i}`, 'Bread, soup.', '[]', 'u_asker', 'u_asker', 100 + i, 3, 1);
   }
   // Every matching link was shared twice with a long, distinct post: five such
   // cards are more text than one Telegram rich message holds.
@@ -171,6 +171,15 @@ try {
   assert.ok(reopened, 'sources reopen after closing');
   assert.deepEqual(cardTitles(richHtml(reopened)), aiTitles.slice(0, cardTitles(richHtml(reopened)).length), 'reopened at the first page');
   assert.equal(editsOf(answerId).length, answerEdits, 'the answer is still untouched');
+
+  // Two Sources messages open at once: row buttons act on the rows their own message shows.
+  await tap(buttonsOf(richHtml(reopened)).find((b) => /next/i.test(b.label)).data, reopened.messageId);
+  const olderPage = editsOf(reopened.messageId).at(-1);
+  assert.equal(cardTitles(richHtml(olderPage))[0], aiTitles[5], 'older message is on page 2');
+  await tap(answerButtons[0].data, answerId);
+  await tap(buttonsOf(richHtml(olderPage)).find((b) => /edit/i.test(b.label)).data, reopened.messageId);
+  const form = richHtml(editsOf(reopened.messageId).at(-1));
+  assert.ok(form.includes(`Title:</b> ${aiTitles[5]}`), `Edit on the older message opens the row it shows: ${(form.match(/Title:<\/b> ([^<]*)/) || [])[1]}`);
 } finally {
   globalThis.fetch = originalFetch;
   sql.close();

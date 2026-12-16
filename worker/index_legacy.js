@@ -12621,13 +12621,10 @@ async function handleTelegramCallbackQuery(cq, env, corsHeaders) {
       return new Response('OK', { status: 200, headers: corsHeaders });
     }
     if (action === 'close') {
-      // An /ai session also backs the answer's Sources button; keep it so the
-      // sources can be reopened until the session expires.
-      const aiSources = !!sessionDocIds(session);
-      if (!aiSources) await env.DB.prepare('DELETE FROM telegram_search_sessions WHERE id = ?').bind(session.id).run().catch(() => {});
+      await env.DB.prepare('DELETE FROM telegram_search_sessions WHERE id = ?').bind(session.id).run().catch(() => {});
       await telegramApi(token, 'answerCallbackQuery', { callback_query_id: cq.id });
       // Result pages are rich messages; the rich edit falls back to classic.
-      await editTelegramRichMessage(token, chatId, msgId, richParagraph(boldHtml(aiSources ? '📚 Sources closed.' : '🔍 Search closed.')), threadId);
+      await editTelegramRichMessage(token, chatId, msgId, richParagraph(boldHtml(sessionDocIds(session) ? '📚 Sources closed.' : '🔍 Search closed.')), threadId);
       return new Response('OK', { status: 200, headers: corsHeaders });
     }
     const callbackUser = await resolveAthenaUserFromTg(env, tgUserId);
@@ -12649,11 +12646,21 @@ async function handleTelegramCallbackQuery(cq, env, corsHeaders) {
     }
     // ---- /ai answer → its sources, as a new message; the answer stays as it is.
     if (action === 'src') {
-      session.page = 0;
       await telegramApi(token, 'answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
-      const view = await getTelegramSearchPage(env, session);
-      await env.DB.prepare('UPDATE telegram_search_sessions SET page = ? WHERE id = ?').bind(view.page, session.id).run().catch(() => {});
-      await sendTelegramRichMessage(token, chatId, view.html, threadId, searchRichButtonRow(session.id, view.page, view.total));
+      // Every Sources message gets its own copy of the session: Edit/Delete
+      // buttons carry page-local indexes resolved through the session's
+      // hit_ids, so two messages sharing one session could act on a row the
+      // tapped message does not show.
+      const now = Date.now();
+      const sources = { ...session, id: `ts_${randomToken().slice(0, 12)}`, page: 0, hit_ids: null, created_at: now, expires_at: now + TG_SEARCH_SESSION_TTL_MS };
+      await env.DB.prepare(
+        `INSERT INTO telegram_search_sessions
+          (id, tg_user_id, chat_id, scope, scope_key, query, page, created_at, expires_at, doc_ids)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+      ).bind(sources.id, String(session.tg_user_id), String(session.chat_id), session.scope, String(session.scope_key),
+        session.query, now, sources.expires_at, session.doc_ids).run();
+      const view = await getTelegramSearchPage(env, sources);
+      await sendTelegramRichMessage(token, chatId, view.html, threadId, searchRichButtonRow(sources.id, view.page, view.total));
       return new Response('OK', { status: 200, headers: corsHeaders });
     }
     // ---- Per-result Bookmark / AI Enrich / Edit / Delete (same DB rows the website uses).
