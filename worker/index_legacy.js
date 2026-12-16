@@ -9636,8 +9636,8 @@ function searchRichButtonRow(sessionId, page, total) {
   return richButtonRow(nav);
 }
 
-function richSearchRowHtml(row, botUsername = '', buttonsHtml = '') {
-  const inner = telegramSearchRowHtml(row, botUsername).replace(/\n/g, '<br>');
+function richSearchRowHtml(row, botUsername = '', buttonsHtml = '', limits = {}) {
+  const inner = telegramSearchRowHtml(row, botUsername, limits).replace(/\n/g, '<br>');
   return '<li>' + inner + (buttonsHtml ? '<br>' + buttonsHtml : '') + '</li>';
 }
 
@@ -9706,7 +9706,62 @@ function searchEditFormHtml(draft, activeField = null, error = '') {
   ].join('\n');
 }
 
-function telegramSearchRowHtml(row, botUsername = '') {
+const TG_CARD_DESCRIPTION_MAX = 600;
+
+/** End index for cutting `text` to at most maxChars, on a whole word and never
+ *  inside a surrogate pair. */
+function wordCutIndex(text, maxChars) {
+  const s = String(text || '');
+  if (s.length <= maxChars) return s.length;
+  let end = maxChars;
+  while (end > maxChars * 0.6 && !/\s/.test(s.charAt(end))) end--;
+  if (end <= maxChars * 0.6) end = maxChars;
+  if (/[\uD800-\uDBFF]/.test(s.charAt(end - 1))) end--;
+  return end;
+}
+
+/** One-paragraph plain text for a search card. Descriptions and file text are
+ *  often Markdown converted from PDFs ("## Title", "**bold**", "[label](url)"),
+ *  and a rich message prints those markers literally. */
+function plainTextExcerpt(value, maxChars) {
+  const text = String(value || '').slice(0, maxChars * 8)
+    .replace(/```[^\n]*/g, ' ')
+    .replace(/!?\[([^\]\n]*)\]\([^)\s]*\)/g, '$1')
+    .replace(/^[ \t]*#{1,6}(?=[\s,.;:!?]|$)/gm, '')
+    .replace(/^[ \t]*>+/gm, '')
+    .replace(/^[ \t]*([-*_])[ \t]*(?:\1[ \t]*){2,}$/gm, ' ')
+    .replace(/^[ \t]*[-*+][ \t]+/gm, '• ')
+    .replace(/\*\*(?=\S)([\s\S]*?\S)\*\*/g, '$1')
+    .replace(/(^|[^\w*])\*(?=\S)([^*\n]*?\S)\*(?![\w*])/g, '$1$2')
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const end = wordCutIndex(text, maxChars);
+  return end >= text.length ? text : text.slice(0, end).replace(/[\s.,;:!?-]+$/, '') + '…';
+}
+
+/** Source posts grouped by text, in their original order, so a post re-shared
+ *  in several chats or topics prints once. Whitespace is ignored, and a short
+ *  counter or credit line added on a re-share ("1/4") is still the same post. */
+function groupSharedPosts(posts) {
+  const groups = [];
+  const sameText = (a, b) => {
+    if (a === b) return true;
+    const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
+    return shorter.length >= 20 && longer.length - shorter.length <= Math.max(12, Math.floor(longer.length / 10)) && longer.includes(shorter);
+  };
+  for (const post of posts || []) {
+    const key = String(post?.message_text ?? '').replace(/\s+/g, ' ').trim();
+    const group = key && groups.find((g) => g.key && sameText(g.key, key));
+    if (group) group.posts.push(post);
+    else groups.push({ key, posts: [post] });
+  }
+  return groups.map((g) => g.posts);
+}
+
+/** Card for one search hit. Shared posts print in full unless the caller has
+ *  to shrink the page to fit one rich message (sourceBodyMax / sourcePostsMax). */
+function telegramSearchRowHtml(row, botUsername = '', { sourceBodyMax = Infinity, sourcePostsMax = Infinity } = {}) {
   // Website card layout: Title / URL / Description / Tags — same 4 sections.
   const title = (row.title && !/^link from telegram/i.test(row.title))
     ? row.title
@@ -9718,8 +9773,8 @@ function telegramSearchRowHtml(row, botUsername = '') {
     bits.push(boldHtml('URL:') + ' ' + linkHtml(row.url, displayUrl));
   }
   else bits.push(boldHtml('URL:') + ' ' + italicHtml(`(${row.filename || 'document'})`));
-  const descRaw = String(row.notes || row.content || '').trim();
-  const desc = descRaw ? linkifyHashtagsHtml(escHtml(descRaw.slice(0, 600)), botUsername) : italicHtml('(no description — /structure fills this)');
+  const descText = plainTextExcerpt(row.notes || row.content, TG_CARD_DESCRIPTION_MAX);
+  const desc = descText ? linkifyHashtagsHtml(escHtml(descText), botUsername) : italicHtml('(no description — /structure fills this)');
   bits.push(boldHtml('Description:') + ' ' + desc);
   let tags = row.tags;
   try { tags = typeof tags === 'string' ? JSON.parse(tags || '[]') : (tags || []); } catch (_) { tags = []; }
@@ -9732,17 +9787,28 @@ function telegramSearchRowHtml(row, botUsername = '') {
     bits.push(italicHtml(`Edited by ${row.last_edited_by_name}`));
   }
   if (row.source_posts?.length) {
-    for (const post of row.source_posts) {
-      const origin = `Chat ${post.chat_id} · Topic ${post.topic_id || 'General'}${post.topic_name ? ` (${post.topic_name})` : ''} · Message ${post.message_id}`;
-      bits.push(post.source_url ? linkHtml(post.source_url, origin) : escHtml(origin));
-      bits.push(telegramSourcePostHtml(post));
+    let shown = 0;
+    for (const group of groupSharedPosts(row.source_posts)) {
+      if (shown >= sourcePostsMax) break;
+      const posts = group.slice(0, sourcePostsMax - shown);
+      shown += posts.length;
+      for (const post of posts) {
+        const origin = `Chat ${post.chat_id} · Topic ${post.topic_id || 'General'}${post.topic_name ? ` (${post.topic_name})` : ''} · Message ${post.message_id}`;
+        bits.push(post.source_url ? linkHtml(post.source_url, origin) : escHtml(origin));
+      }
+      const body = telegramSourcePostHtml(group[0], sourceBodyMax);
+      if (body) bits.push(body);
     }
+    const hidden = row.source_posts.length - shown;
+    if (hidden > 0) bits.push(italicHtml(`+${hidden} more share${hidden === 1 ? '' : 's'}`));
   }
   return bits.join('\n');
 }
 
-function telegramSourcePostHtml(post) {
-  const text = String(post.message_text ?? '');
+function telegramSourcePostHtml(post, maxChars = Infinity) {
+  const full = String(post.message_text ?? '');
+  const cut = wordCutIndex(full, maxChars);
+  const text = full.slice(0, cut);
   const message = post.message || {};
   const entities = message.entities || message.caption_entities || [];
   const links = entities.filter(entity => entity.url && /^https?:\/\//i.test(entity.url))
@@ -9757,6 +9823,7 @@ function telegramSourcePostHtml(post) {
     offset = end;
   }
   parts.push(escHtml(text.slice(offset)));
+  if (cut < full.length) parts.push(parts.pop().trimEnd() + '…');
   return parts.join('');
 }
 
@@ -9794,6 +9861,10 @@ function linkifyHashtagsHtml(escapedText, botUsername = '') {
     return tagLinkHtmlSync(lower, botUsername);
   });
 }
+
+// A page with full shared posts can pass the rich-message cap, and an edit then
+// cuts it mid-card and drops the pager row. Posts shrink only as far as needed.
+const TG_SEARCH_PAGE_FIT_STEPS = [{}, { sourceBodyMax: 1500 }, { sourceBodyMax: 500 }, { sourceBodyMax: 200, sourcePostsMax: 3 }];
 
 async function getTelegramSearchPage(env, session) {
   const accelerated = await meiliSearchScope(env, session.scope, session.scope_key, session.query, {
@@ -9841,9 +9912,15 @@ async function getTelegramSearchPage(env, session) {
     await env.DB.prepare('UPDATE telegram_search_sessions SET hit_ids = ? WHERE id = ?').bind(JSON.stringify(hitIds), session.id).run().catch(() => {});
   } catch (_) {}
   const sessionIsGod = isGodTgId(session.tg_user_id, env);
-  const html = hits.length
-    ? `${header}\n<p><i>${escHtml(session.query)}</i></p>\n<ol>${hits.map((r, i) => richSearchRowHtml(r, botUsername, searchRowButtons(session.id, i, { isGod: sessionIsGod }))).join('')}</ol>`
-    : `${header}\n<p>${escHtml(session.query ? 'No matching saved items.' : 'Enter a search query.')}</p>`;
+  let html = `${header}\n<p>${escHtml(session.query ? 'No matching saved items.' : 'Enter a search query.')}</p>`;
+  if (hits.length) {
+    // Leave room for the pager row the caller appends.
+    const pageMax = TG_RICH_MSG_MAX - 1000;
+    for (const limits of TG_SEARCH_PAGE_FIT_STEPS) {
+      html = `${header}\n<p><i>${escHtml(session.query)}</i></p>\n<ol>${hits.map((r, i) => richSearchRowHtml(r, botUsername, searchRowButtons(session.id, i, { isGod: sessionIsGod }), limits)).join('')}</ol>`;
+      if (html.length <= pageMax) break;
+    }
+  }
   // Thin cloned rows upgrade in the background, same as website search —
   // bot-found links get their descriptions and AI tags too.
   try { queueMissingLinkEnrichment(env, session.scope, session.scope_key, hits); } catch (_) {}

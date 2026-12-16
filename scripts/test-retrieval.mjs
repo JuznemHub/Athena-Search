@@ -1086,3 +1086,32 @@ console.log('clone attribution tests passed');
 }
 
 console.log('section layout tests passed');
+
+{
+  // Search cards stay readable: file text is stored as Markdown converted from
+  // PDFs, and the same post is often shared in several chats.
+  const descriptionOf = (html) => html.split('\n').find((line) => line.startsWith('<b>Description:</b> ')).slice('<b>Description:</b> '.length);
+  const doc = {
+    title: '2312.16171.pdf', filename: '2312.16171.pdf', isDocument: true, notes: '', tags: '[]',
+    content: '## Principled Instructions Are All You Need\n\n#### Sondos Mahmoud Bsharat\n\n*∗*\n\n**Abstract**\n\nThis paper introduces 26 guiding [principles](https://example.com/p) for `prompting`.\n',
+  };
+  const docDescription = descriptionOf(telegramSearchRowHtml(doc, ''));
+  assert.ok(!/[#*`]|\]\(/.test(docDescription), `no raw Markdown in the description: ${docDescription}`);
+  assert.ok(docDescription.includes('Principled Instructions Are All You Need Sondos Mahmoud Bsharat'), 'headings read as one paragraph');
+  assert.ok(docDescription.includes('Abstract This paper introduces 26 guiding principles for prompting.'), 'link and code keep their text');
+  const long = descriptionOf(telegramSearchRowHtml({ title: 'Long', url: 'https://example.com/long', notes: 'word '.repeat(300), tags: '[]' }, ''));
+  assert.ok(long.endsWith('word…') && long.length < 1500, `long description is cut after a whole word: ${long.slice(-20)}`);
+
+  const guide = 'Guide to free llms.\n\nUse an api key and a frontend.';
+  const post = (chat, message, text) => ({ chat_id: chat, topic_id: '7', message_id: message, source_url: `https://t.me/c/${chat}/${message}`, message_text: text });
+  const shared = telegramSearchRowHtml({
+    title: 'Guide', url: 'https://example.com/guide', notes: 'A guide.', tags: '[]',
+    source_posts: [post('1001', '1', guide), post('1001', '2', `1/4\n\n${guide}`), post('1002', '3', 'Our latest camera guide.'), post('1003', '4', guide)],
+  }, '');
+  assert.equal(shared.split('Use an api key and a frontend.').length - 1, 1, 'a post shared several times is printed once');
+  assert.ok(shared.includes('Our latest camera guide.'), 'a different post is still printed');
+  for (const message of ['1', '2', '3', '4']) assert.ok(shared.includes(`Message ${message}</a>`), `share ${message} keeps its origin link`);
+  assert.ok(shared.indexOf('Message 4</a>') < shared.indexOf('Use an api key'), 'repeat shares are listed with the text they share');
+}
+
+console.log('search card readability tests passed');
